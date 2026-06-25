@@ -1,2 +1,5 @@
 __pycache__/
 *.py[cod]
+
+# Claude Code runtime data (session files, rate history)
+.claude/data/

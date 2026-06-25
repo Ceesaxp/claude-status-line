@@ -177,16 +177,31 @@ def progress_bar(pct: float, tokens: int, width: int = 10) -> str:
 # Settings / env lookup
 # ---------------------------------------------------------------------------
 
+_SETTINGS_CACHE: dict | None = None
+
+
+def _settings() -> dict:
+    """Load ~/.claude/settings.json once per process and cache it.
+
+    The status line is a fresh process per render, so process-lifetime caching
+    is safe and avoids re-reading + re-parsing settings.json for every lookup
+    (effort level, auto-compact window, legacy effortLevel)."""
+    global _SETTINGS_CACHE
+    if _SETTINGS_CACHE is None:
+        data: dict = {}
+        try:
+            settings_file = Path.home() / ".claude" / "settings.json"
+            if settings_file.exists():
+                data = json.loads(settings_file.read_text(encoding="utf-8")) or {}
+        except Exception:
+            data = {}
+        _SETTINGS_CACHE = data
+    return _SETTINGS_CACHE
+
+
 def _settings_env() -> dict:
-    """Load env block from ~/.claude/settings.json (fresh every call)."""
-    try:
-        settings_file = Path.home() / ".claude" / "settings.json"
-        if settings_file.exists():
-            data = json.loads(settings_file.read_text(encoding="utf-8"))
-            return data.get("env", {}) or {}
-    except Exception:
-        pass
-    return {}
+    """Env block from cached settings.json."""
+    return _settings().get("env", {}) or {}
 
 
 def _get_env(key: str) -> str | None:
@@ -218,8 +233,9 @@ def _effort_from_transcript(transcript_path: str | None) -> str | None:
     Content looks like:
       "<local-command-stdout>Set model to ... with max effort</local-command-stdout>"
 
-    Strategy: grep finds JSONL lines with the right tag, then we JSON-parse
-    the last match and extract effort from the decoded content string.
+    Strategy: single in-process pass over the file (no grep subprocess fork).
+    A cheap substring pre-filter skips non-matching lines at C speed; only the
+    last matching line is JSON-parsed and decoded.
     """
     if not transcript_path:
         return None
@@ -227,36 +243,35 @@ def _effort_from_transcript(transcript_path: str | None) -> str | None:
         p = Path(transcript_path)
         if not p.exists():
             return None
-        # Find JSONL lines that are actual /model output (not code/comments)
-        # Match both "Set model to" and "Kept model as"
-        result = subprocess.run(
-            ["grep", "-E", "local-command-stdout>(Set model to|Kept model as)", str(p)],
-            capture_output=True, text=True, timeout=2,
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
-        # Take the last matching JSONL line, parse as JSON to get clean content
-        lines = result.stdout.strip().split("\n")
-        for line in reversed(lines):
-            try:
-                entry = json.loads(line)
-                # New format: system entries have "content" directly
-                # Old format: assistant entries have "message.content"
-                content = entry.get("content", "")
-                if not content or not isinstance(content, str):
-                    msg = entry.get("message")
-                    if isinstance(msg, dict):
-                        content = msg.get("content", "")
-                if not isinstance(content, str):
+        # One pass, O(1) memory: keep only the last line that looks like
+        # /model output. Substring checks avoid JSON-parsing every line.
+        last_match: str | None = None
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "local-command-stdout>" not in line:
                     continue
-                # Content is decoded — ANSI escapes are real bytes now
-                clean = re.sub(r"\x1b\[[0-9;]*m", "", content)
-                # Try both patterns
-                m = _MODEL_SET_RE.search(clean) or _MODEL_KEPT_RE.search(clean)
-                if m:
-                    return m.group(1)
-            except (json.JSONDecodeError, AttributeError):
-                continue
+                if "Set model to" in line or "Kept model as" in line:
+                    last_match = line
+        if last_match is None:
+            return None
+        try:
+            entry = json.loads(last_match)
+        except json.JSONDecodeError:
+            return None
+        # New format: system entries have "content" directly
+        # Old format: assistant entries have "message.content"
+        content = entry.get("content", "")
+        if not content or not isinstance(content, str):
+            msg = entry.get("message")
+            if isinstance(msg, dict):
+                content = msg.get("content", "")
+        if not isinstance(content, str):
+            return None
+        # Content is decoded — ANSI escapes are real bytes now
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", content)
+        m = _MODEL_SET_RE.search(clean) or _MODEL_KEPT_RE.search(clean)
+        if m:
+            return m.group(1)
     except Exception:
         pass
     return None
@@ -296,10 +311,118 @@ def get_session_duration(session_id: str, workspace_dir: str | None = None) -> f
 
 
 # ---------------------------------------------------------------------------
+# Git branch
+# ---------------------------------------------------------------------------
+
+_HEAD_REF_PREFIX = "ref: refs/heads/"
+
+
+def _branch_from_head(git_dir: Path) -> str | None:
+    """Read the current branch from a git dir's HEAD file. None if detached."""
+    head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    if head.startswith(_HEAD_REF_PREFIX):
+        return head[len(_HEAD_REF_PREFIX):] or None
+    return None  # detached HEAD (raw SHA) — treat as no branch, like symbolic-ref
+
+
+def _git_branch(cwd: str) -> str | None:
+    """Current branch name, fork-free in the common case.
+
+    Walks up from cwd to find .git and reads HEAD directly (no `git` subprocess).
+    Handles `.git` as a dir (normal repo) and as a file (worktrees/submodules,
+    where it's a `gitdir: <path>` pointer). Falls back to `git symbolic-ref`
+    for anything unusual so behavior never regresses."""
+    try:
+        start = Path(cwd).resolve()
+        for base in (start, *start.parents):
+            gitpath = base / ".git"
+            if gitpath.is_dir():
+                return _branch_from_head(gitpath)
+            if gitpath.is_file():
+                content = gitpath.read_text(encoding="utf-8").strip()
+                if content.startswith("gitdir: "):
+                    real = Path(content[len("gitdir: "):])
+                    if not real.is_absolute():
+                        real = (base / real).resolve()
+                    return _branch_from_head(real)
+                break  # unexpected .git file — drop to fallback
+    except Exception:
+        pass
+    # Fallback: robust but spawns a process. Rare in practice.
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, "--no-optional-locks", "symbolic-ref", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+        return out or None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Rate limit prompt estimation
 # ---------------------------------------------------------------------------
 
 RATE_HISTORY_FILE = Path.home() / ".claude" / "data" / "rate_history.jsonl"
+
+# Cap the history file so it can't grow unbounded — old snapshots are useless
+# for the per-prompt estimate and only slow down every render's parse.
+RATE_HISTORY_MAX_LINES = 2000
+
+# Parsed entries cached for this process (one render). Loaded at most once and
+# reused by the dedup check plus both (5h / 7d) estimates instead of re-reading
+# and re-parsing the whole file three times.
+_RATE_ENTRIES_CACHE: list[dict] | None = None
+
+
+def _load_rate_entries() -> list[dict]:
+    """Load & cache parsed entries from rate_history.jsonl for this process.
+
+    Returns the full list (possibly empty); callers apply their own minimums."""
+    global _RATE_ENTRIES_CACHE
+    if _RATE_ENTRIES_CACHE is not None:
+        return _RATE_ENTRIES_CACHE
+    entries: list[dict] = []
+    try:
+        if RATE_HISTORY_FILE.exists():
+            for line in RATE_HISTORY_FILE.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except Exception:
+        entries = []
+    _RATE_ENTRIES_CACHE = entries
+    return entries
+
+
+def _append_rate_entry(entry: dict, entries: list[dict]) -> None:
+    """Persist a new snapshot, trimming to RATE_HISTORY_MAX_LINES, and keep the
+    in-process cache consistent. `entries` is the already-loaded current list."""
+    global _RATE_ENTRIES_CACHE
+    try:
+        RATE_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if len(entries) >= RATE_HISTORY_MAX_LINES:
+            # Rewrite atomically, keeping only the most recent entries. Re-dumping
+            # from parsed entries also drops any previously corrupt lines.
+            keep = entries[-(RATE_HISTORY_MAX_LINES - 1):] + [entry]
+            tmp = RATE_HISTORY_FILE.with_name(RATE_HISTORY_FILE.name + ".tmp")
+            tmp.write_text(
+                "\n".join(json.dumps(e, ensure_ascii=False) for e in keep) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, RATE_HISTORY_FILE)
+            _RATE_ENTRIES_CACHE = keep
+        else:
+            with open(RATE_HISTORY_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            entries.append(entry)
+            _RATE_ENTRIES_CACHE = entries
+    except Exception:
+        pass
 
 
 def record_rate_snapshot(data: dict, prompt_count: int | None) -> None:
@@ -312,6 +435,12 @@ def record_rate_snapshot(data: dict, prompt_count: int | None) -> None:
     seven_day = rate_limits.get("seven_day", {})
     session_id = data.get("session_id", "")
 
+    # Dedup against the already-loaded entries (no extra file read).
+    entries = _load_rate_entries()
+    for prev in entries:
+        if prev.get("sid") == session_id and prev.get("pc") == prompt_count:
+            return  # already recorded
+
     entry = {
         "ts": datetime.now().astimezone().isoformat(),
         "sid": session_id,
@@ -319,48 +448,7 @@ def record_rate_snapshot(data: dict, prompt_count: int | None) -> None:
         "5h_pct": five_hour.get("used_percentage"),
         "7d_pct": seven_day.get("used_percentage"),
     }
-
-    RATE_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    # Check if we already recorded this prompt_count for this session
-    try:
-        if RATE_HISTORY_FILE.exists():
-            lines = RATE_HISTORY_FILE.read_text(encoding="utf-8").strip().split("\n")
-            # Check last 20 lines for duplicate (multiple sessions interleave)
-            for line in lines[-20:]:
-                try:
-                    prev = json.loads(line)
-                    if prev.get("sid") == session_id and prev.get("pc") == prompt_count:
-                        return  # already recorded
-                except json.JSONDecodeError:
-                    continue
-    except Exception:
-        pass
-
-    try:
-        with open(RATE_HISTORY_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-
-
-def _load_rate_entries() -> list[dict] | None:
-    """Load parsed entries from rate_history.jsonl."""
-    if not RATE_HISTORY_FILE.exists():
-        return None
-    try:
-        lines = RATE_HISTORY_FILE.read_text(encoding="utf-8").strip().split("\n")
-        if len(lines) < 2:
-            return None
-        entries = []
-        for line in lines:
-            try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-        return entries if len(entries) >= 2 else None
-    except Exception:
-        return None
+    _append_rate_entry(entry, entries)
 
 
 def estimate_remaining_prompts(current_pct: float, key: str = "5h_pct") -> int | None:
@@ -371,7 +459,7 @@ def estimate_remaining_prompts(current_pct: float, key: str = "5h_pct") -> int |
     cross-session interleaving and outlier issues.
     """
     entries = _load_rate_entries()
-    if not entries:
+    if len(entries) < 2:
         return None
 
     try:
@@ -425,12 +513,7 @@ def generate(data: dict) -> str:
     if not effort:
         effort = _get_env("CLAUDE_CODE_EFFORT_LEVEL")
     if not effort:
-        try:
-            settings_file = Path.home() / ".claude" / "settings.json"
-            if settings_file.exists():
-                effort = json.loads(settings_file.read_text(encoding="utf-8")).get("effortLevel")
-        except Exception:
-            pass
+        effort = _settings().get("effortLevel")
     # Model color: more powerful = more aggressive
     model_lower = model.lower()
     if "opus" in model_lower:
@@ -452,10 +535,7 @@ def generate(data: dict) -> str:
     cwd = ws.get("current_dir") or ws.get("project_dir") or ""
     if cwd:
         try:
-            branch = subprocess.run(
-                ["git", "-C", cwd, "--no-optional-locks", "symbolic-ref", "--short", "HEAD"],
-                capture_output=True, text=True, timeout=2,
-            ).stdout.strip()
+            branch = _git_branch(cwd)
             if branch:
                 BRANCH_ICONS = {
                     "feat": ("\U0001F680", CYAN),       # 🚀
