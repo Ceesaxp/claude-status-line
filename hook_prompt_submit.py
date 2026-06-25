@@ -13,6 +13,7 @@ Source: https://github.com/egerev/claude-status-line
 """
 
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -42,10 +43,16 @@ def update_session(session_id: str) -> None:
     data["session_id"] = session_id
     data["prompt_count"] = data.get("prompt_count", 0) + 1
 
+    # Atomic write: serialize to a per-process temp file, then rename into place.
+    # A crash or a concurrent session mid-write can no longer leave the session
+    # file truncated/corrupt (the status line silently drops a corrupt file,
+    # losing duration + prompt count). os.replace is atomic on POSIX and Windows.
     try:
-        session_file.write_text(
+        tmp = session_file.with_name(f"{session_file.name}.{os.getpid()}.tmp")
+        tmp.write_text(
             json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+        os.replace(tmp, session_file)
     except Exception:
         pass
 

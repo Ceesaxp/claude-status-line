@@ -30,8 +30,22 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Opt-in diagnostics. The status line swallows every error so it can never crash
+# the prompt UI, which makes a silently-empty segment undiagnosable. Set
+# STATUS_LINE_DEBUG=1 to print tracebacks to stderr (separate from the status
+# line on stdout). Silent by default.
+_DEBUG = bool(os.environ.get("STATUS_LINE_DEBUG"))
+
+
+def _debug(where: str) -> None:
+    """Print the active exception's traceback to stderr when debugging is on."""
+    if _DEBUG:
+        print(f"[status_line debug] {where}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
 
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -194,6 +208,7 @@ def _settings() -> dict:
             if settings_file.exists():
                 data = json.loads(settings_file.read_text(encoding="utf-8")) or {}
         except Exception:
+            _debug("settings: failed to read ~/.claude/settings.json")
             data = {}
         _SETTINGS_CACHE = data
     return _SETTINGS_CACHE
@@ -273,7 +288,7 @@ def _effort_from_transcript(transcript_path: str | None) -> str | None:
         if m:
             return m.group(1)
     except Exception:
-        pass
+        _debug("effort: failed to parse transcript")
     return None
 
 
@@ -303,10 +318,14 @@ def get_session_duration(session_id: str, workspace_dir: str | None = None) -> f
         created_at = data.get("created_at")
         if created_at:
             start = datetime.fromisoformat(created_at)
+            # Tolerate naive timestamps from older session files: assume local
+            # tz so the subtraction against aware `now` doesn't raise.
+            if start.tzinfo is None:
+                start = start.astimezone()
             now = datetime.now(timezone.utc)
             return (now - start).total_seconds()
     except Exception:
-        pass
+        _debug("duration: failed to read/parse session file")
     return None
 
 
@@ -347,7 +366,7 @@ def _git_branch(cwd: str) -> str | None:
                     return _branch_from_head(real)
                 break  # unexpected .git file — drop to fallback
     except Exception:
-        pass
+        _debug("git: fast-path HEAD read failed, trying subprocess")
     # Fallback: robust but spawns a process. Rare in practice.
     try:
         out = subprocess.run(
@@ -356,6 +375,7 @@ def _git_branch(cwd: str) -> str | None:
         ).stdout.strip()
         return out or None
     except Exception:
+        _debug("git: symbolic-ref fallback failed")
         return None
 
 
@@ -394,6 +414,7 @@ def _load_rate_entries() -> list[dict]:
                 except json.JSONDecodeError:
                     continue
     except Exception:
+        _debug("rate: failed to read rate_history.jsonl")
         entries = []
     _RATE_ENTRIES_CACHE = entries
     return entries
@@ -422,7 +443,7 @@ def _append_rate_entry(entry: dict, entries: list[dict]) -> None:
             entries.append(entry)
             _RATE_ENTRIES_CACHE = entries
     except Exception:
-        pass
+        _debug("rate: failed to append/trim rate_history.jsonl")
 
 
 def record_rate_snapshot(data: dict, prompt_count: int | None) -> None:
@@ -694,6 +715,7 @@ def main() -> None:
         data = json.loads(sys.stdin.read())
         print(generate(data))
     except Exception as e:
+        _debug("main: top-level failure")
         print(f"{RED}[Error] {e}{RESET}")
 
 
